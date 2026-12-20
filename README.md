@@ -225,7 +225,7 @@ A：只存在电视本地的 SharedPreferences 里，不会上传到任何第三
 
 ## 许可证
 
-本项目使用 [MIT License](LICENSE)，可自由 fork、修改、商用，只需保留版权声明。
+本项目使用 [MIT License](LICENSE)，保留版权声明。
 
 
 ---
