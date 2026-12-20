@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Apple 亮色：浅灰蓝分组底 + 白色卡片 + 系统蓝强调 -->
+    <color name="bg">#FFF4F7FC</color>
+    <color name="panel">#FFFFFFFF</color>
+    <color name="accent">#FF0066CC</color>
+    <color name="text">#FF16202E</color>
+    <color name="sub">#FF64748B</color>
+</resources>

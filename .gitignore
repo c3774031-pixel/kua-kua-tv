@@ -1,0 +1,23 @@
+# Gradle / Android build
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+
+# SDK / generated
+captures/
+.externalNativeBuild/
+.cxx/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local debug artifacts
+*.log
+crash.log
+
+# Release binaries (provided via GitHub Releases)
+apk/
