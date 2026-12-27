@@ -29,6 +29,7 @@ import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.media3.common.AudioAttributes;
 import androidx.media3.common.C;
@@ -120,6 +121,10 @@ public class PlayerActivity extends Activity {
     private View dimView;
     private int brightnessIdx = 5;
     private View scrim;
+    /** 右侧菜单背后的连续渐变毛玻璃：模糊下层时间轴而不是盖一块矩形玻璃 */
+    private GlassKit.GradientFrostView panelScrim;
+    /** 实时背景折射场：所有玻璃透镜共用同一份模糊背景 */
+    private final GlassKit.Field glassField = new GlassKit.Field();
     private LinearLayout controls;
     private LinearLayout seekLayer;
     private LinearLayout btnRow;
@@ -164,6 +169,10 @@ public class PlayerActivity extends Activity {
     /** 菜单栏由 3 横线键呼出后置位，期间不做 2 秒自动隐藏，只有再按该键才隐藏 */
     private boolean menuPinned = false;
     private int chipIndex = 0;
+    /** 记录上一次焦点位置，用于给出方向性的滑入动画 */
+    private int lastFocusChip = -1;
+    private int lastPanelIndex = -1;
+    private int lastFocusLayer = -1;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService exec = Executors.newCachedThreadPool();
@@ -179,20 +188,32 @@ public class PlayerActivity extends Activity {
     private boolean resumeConfirmPending = false;
     private LinearLayout resumePrompt;
     private TextView resumePromptText;
-    /** 播完后的自动下一集确认：5 秒倒计时，中间键立即播放，返回键退出 */
+    /** 播完后的自动下一集确认：5 秒倒计时，可选「取消」或「播放」 */
     private boolean nextConfirmPending = false;
     private int nextEpIndex = -1;
     private int nextCountdown = 5;
+    /** 绝对截止时间戳：倒计时按真实时间走，startTicker 兜底，避免任何 tick 丢失导致必须按遥控器 */
+    private long nextConfirmDeadline = 0;
+    /** 0 = 取消（默认焦点，按中间键即取消退出），1 = 立即播放下一集 */
+    private int nextChoice = 0;
     private LinearLayout nextPrompt;
-    private TextView nextPromptText;
+    private MarqueeTextView nextPromptText;
     private TextView nextPromptCountdown;
+    private TextView nextCancelBtn;
+    private TextView nextPlayBtn;
     private final Runnable nextTick = new Runnable() {
         @Override public void run() {
             if (!nextConfirmPending || activityStopped || isFinishing()) return;
-            nextCountdown--;
-            if (nextCountdown <= 0) { confirmNextEpisode(); return; }
-            nextPromptCountdown.setText(nextCountdown + " 秒后自动播放");
-            ui.postDelayed(this, 1000);
+            long left = nextConfirmDeadline - System.currentTimeMillis();
+            int sec = (int) Math.ceil(left / 1000.0);
+            if (sec <= 0) {
+                CrashLogger.log("nextTick timeout -> confirmNextEpisode");
+                confirmNextEpisode();
+                return;
+            }
+            nextCountdown = sec;
+            nextPromptCountdown.setText(sec + " 秒后自动播放");
+            ui.postDelayed(this, 250);
         }
     };
     private final Runnable resumeTimeout = new Runnable() {
@@ -211,17 +232,22 @@ public class PlayerActivity extends Activity {
         if (resumePrompt != null) resumePrompt.setVisibility(View.GONE);
     }
 
-    /** 长按快进/快退：按键 2 秒后执行 ±60 秒 */
+    /** 长按快进/快退：画面层左右键 3 秒、按钮层中间键 2 秒后执行 ±60 秒 */
+    private static final int LONG_CHIP_CENTER = 1;
+    private static final int LONG_SCREEN_DIR = 2;
     private Runnable longPressRunnable = null;
     private boolean longPressFired = false;
     /** 一次长按会话是否进行中：锁定方向，松手时即使焦点层已变也只做本次快进/快退 */
     private boolean longPressActive = false;
     private int longPressDir = 0;
+    private int longPressSource = 0;
 
     /** 播放器世代 + 连续错误计数，防止旧 player 回调切源递归导致崩溃 */
     private int playerGeneration = 0;
     private int errorStreak = 0;
     private boolean activityStopped = false;
+    /** 当前 player 属于哪一集：只有同一集切换播放源时才续接进度，切集绝不能带旧进度 */
+    private String playSourceFid = null;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -235,8 +261,12 @@ public class PlayerActivity extends Activity {
         if (fid == null) { finish(); return; }
         ArrayList<String> f = getIntent().getStringArrayListExtra("ep_fids");
         ArrayList<String> n = getIntent().getStringArrayListExtra("ep_names");
-        if (f != null && n != null && f.size() == n.size()) { epFids = f; epNames = n; }
-        epIndex = getIntent().getIntExtra("ep_index", -1);
+        if (f != null && n != null && f.size() == n.size()) {
+            epFids = f; epNames = n;
+            sortEpisodes(); // 按文件名先后排序，自动下一集和选集顺序都以文件名为准
+        } else {
+            epIndex = -1;
+        }
 
         root = new FrameLayout(this);
         root.setBackgroundColor(0xFF000000);
@@ -253,12 +283,18 @@ public class PlayerActivity extends Activity {
         if (brightnessIdx < 0 || brightnessIdx >= BRIGHTNESS_LEVELS.length) brightnessIdx = 5;
         applyBrightness();
 
-        // clear 变体的暗化层：控件可见时给富媒体背景加一层自底向上的暗化
+        // 底部柔和暗化渐变：取代原来包住整条控制栏的玻璃框，Apple 播放器式无边框悬浮控件
         scrim = new View(this);
         scrim.setBackground(new GradientDrawable(GradientDrawable.Orientation.BOTTOM_TOP,
-                new int[]{0x4D000000, 0x00000000}));
+                new int[]{0x80000000, 0x00000000}));
         scrim.setVisibility(View.GONE);
         root.addView(scrim, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 右侧连续渐变毛玻璃：只模糊与子菜单重叠的下层控制区，柔和淡出、没有矩形玻璃边界
+        panelScrim = new GlassKit.GradientFrostView(this, glassField, true);
+        panelScrim.setFrostEnabled(false);
+        root.addView(panelScrim, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildControls();
@@ -269,6 +305,7 @@ public class PlayerActivity extends Activity {
         buildMuteBadge();
         buildClock();
         setContentView(root);
+        glassField.bind(root);
 
         resumePos = prefs.lastPosition(fid);
         resumeApplied = false;
@@ -278,7 +315,31 @@ public class PlayerActivity extends Activity {
         ui.post(clockTick);
     }
 
+    /** 同文件夹剧集按文件名升序排（API 23 不能用 List.sort / Comparator） */
+    private void sortEpisodes() {
+        for (int a = 1; a < epFids.size() && a < epNames.size(); a++) {
+            String kf = epFids.get(a), kn = epNames.get(a);
+            int b = a - 1;
+            while (b >= 0 && epNames.get(b).compareToIgnoreCase(kn) > 0) {
+                epFids.set(b + 1, epFids.get(b));
+                epNames.set(b + 1, epNames.get(b));
+                b--;
+            }
+            epFids.set(b + 1, kf);
+            epNames.set(b + 1, kn);
+        }
+        epIndex = epFids.indexOf(fid);
+    }
+
     private int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    /** 高透无边框玻璃底（未选中态） */
+    private GradientDrawable clearGlass(float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(0x14FFFFFF);
+        g.setCornerRadius(dp((int) radiusDp));
+        return g;
+    }
 
     private TextView text(String s, float sp, int c) {
         TextView t = new TextView(this);
@@ -297,8 +358,9 @@ public class PlayerActivity extends Activity {
     private void buildControls() {
         controls = new LinearLayout(this);
         controls.setOrientation(LinearLayout.VERTICAL);
-        controls.setBackground(new GlassDrawable(false, 16, true));
-        controls.setPadding(dp(20), dp(12), dp(20), dp(10));
+        // 无外框：Apple 视频播放器式悬浮控件，只靠底部渐变保证可读性
+        controls.setBackground(null);
+        controls.setPadding(dp(24), dp(12), dp(24), dp(14));
         FrameLayout.LayoutParams cpar = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cpar.gravity = Gravity.BOTTOM;
@@ -318,21 +380,20 @@ public class PlayerActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         controls.addView(titleRow);
 
-        // L1：进度条层 —— 时间 / 进度条 / 总时长，一行排开
+        // L1：进度条层 —— 时间 / 蓝色时间轴与滑块 / 总时长，一行排开；不要任何外框
         seekLayer = new LinearLayout(this);
         seekLayer.setOrientation(LinearLayout.HORIZONTAL);
         seekLayer.setGravity(Gravity.CENTER_VERTICAL);
-        seekLayer.setBackground(new GlassDrawable(false, 12, true));
-        seekLayer.setPadding(dp(12), dp(8), dp(12), dp(8));
+        seekLayer.setPadding(0, dp(6), 0, dp(6));
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        slp.setMargins(0, dp(12), 0, 0);
+        slp.setMargins(0, dp(10), 0, 0);
         seekLayer.setLayoutParams(slp);
 
         timeText = text("00:00:00", 13, 0xE6FFFFFF);
         seekLayer.addView(timeText);
         seek = new SeekView(this);
-        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, dp(20), 1f);
+        LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0, dp(26), 1f);
         sp.setMargins(dp(14), 0, dp(14), 0);
         seekLayer.addView(seek, sp);
         durationText = text("--:--:--", 13, 0xE6FFFFFF);
@@ -363,12 +424,12 @@ public class PlayerActivity extends Activity {
         root.addView(controls, cpar);
     }
 
-    /** 纯图标按钮：默认几乎透明，焦点时转蓝色玻璃并轻微放大 */
+    /** 纯图标按钮：无边框，默认透明，聚焦时浮出一块无描边的蓝色液态玻璃 */
     private View actionButton(LinearLayout parent, int icon, View.OnClickListener l) {
         LinearLayout b = new LinearLayout(this);
         b.setOrientation(LinearLayout.HORIZONTAL);
         b.setGravity(Gravity.CENTER);
-        b.setBackground(new GlassDrawable(false, 14, true));
+        b.setBackground(null);
         b.setFocusable(false);
         b.setPadding(0, dp(6), 0, dp(6));
 
@@ -387,16 +448,17 @@ public class PlayerActivity extends Activity {
         return b;
     }
 
-    /** 右侧朴素菜单栏：默认 GONE，只有点击「亮度 / 选集」才弹出 */
+    /** 右侧无边框子菜单：默认 GONE，只有点击「亮度 / 选集」才弹出 */
     private void buildSidePanel() {
         sidePanel = new LinearLayout(this);
         sidePanel.setOrientation(LinearLayout.VERTICAL);
-        sidePanel.setBackground(new GlassDrawable(false, 20));
-        sidePanel.setPadding(dp(22), dp(20), dp(22), dp(20));
+        // 去掉最外面框框：靠 panelScrim 暗角衬托，菜单本身透明悬浮
+        sidePanel.setBackground(null);
+        sidePanel.setPadding(dp(18), dp(16), dp(18), dp(16));
         sidePanel.setVisibility(View.GONE);
-        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(dp(320), dp(430));
-        pp.gravity = Gravity.RIGHT | Gravity.CENTER_VERTICAL;
-        pp.setMargins(0, 0, dp(28), 0);
+        FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(dp(320), dp(380));
+        pp.gravity = Gravity.RIGHT | Gravity.TOP;
+        pp.setMargins(0, dp(50), dp(34), 0);
         sidePanel.setLayoutParams(pp);
 
         panelTitle = text("菜单", 18, 0xFFFFFFFF);
@@ -422,7 +484,7 @@ public class PlayerActivity extends Activity {
         actionToast = new LinearLayout(this);
         actionToast.setOrientation(LinearLayout.HORIZONTAL);
         // 胶囊形：圆角接近高度一半（约 64dp 高 → 30dp 圆角），符合 Liquid Glass 默认 capsule
-        actionToast.setBackground(new GlassDrawable(false, 30));
+        actionToast.setBackground(new GlassKit.RefractionLens(glassField, actionToast, GlassKit.CAPSULE, true));
         actionToast.setGravity(Gravity.CENTER_VERTICAL);
         actionToast.setPadding(dp(20), dp(12), dp(26), dp(12));
         actionToast.setVisibility(View.GONE);
@@ -463,7 +525,7 @@ public class PlayerActivity extends Activity {
     private void buildMuteBadge() {
         muteBadge = text("已静音", 14, 0xFFFFFFFF);
         muteBadge.setTypeface(Typeface.DEFAULT_BOLD);
-        muteBadge.setBackground(new GlassDrawable(false, 16));
+        muteBadge.setBackground(new GlassKit.RefractionLens(glassField, muteBadge, GlassKit.CAPSULE, true));
         muteBadge.setPadding(dp(18), dp(8), dp(18), dp(8));
         muteBadge.setVisibility(View.GONE);
         FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(
@@ -473,68 +535,144 @@ public class PlayerActivity extends Activity {
         root.addView(muteBadge, p);
     }
 
-    /** 自动下一集确认玻璃提示：显示文件名 + 5 秒倒计时 */
+    /** 自动下一集确认大对话框：宽幅文件名左右飘动显示 + 5 秒倒计时 */
     private void buildNextPrompt() {
         nextPrompt = new LinearLayout(this);
         nextPrompt.setOrientation(LinearLayout.VERTICAL);
-        nextPrompt.setBackground(new GlassDrawable(false, 26));
-        nextPrompt.setPadding(dp(30), dp(24), dp(30), dp(22));
+        nextPrompt.setBackground(new GlassKit.RefractionLens(glassField, nextPrompt, 28, true));
+        nextPrompt.setPadding(dp(40), dp(30), dp(40), dp(26));
+        nextPrompt.setClipToPadding(false);
         nextPrompt.setVisibility(View.GONE);
 
-        TextView main = text("即将播放下一集", 20, 0xFFFFFFFF);
+        TextView main = text("即将播放下一集", 24, 0xFFFFFFFF);
         main.setTypeface(Typeface.DEFAULT_BOLD);
         nextPrompt.addView(main);
 
-        nextPromptText = text("", 17, 0xFFFFFFFF);
+        // 长文件名放不下时左右往复飘动，完整展示
+        nextPromptText = new MarqueeTextView(this);
+        nextPromptText.setTextSize(20);
         nextPromptText.setTypeface(Typeface.DEFAULT_BOLD);
-        nextPromptText.setMaxWidth(dp(520));
-        nextPromptText.setEllipsize(TextUtils.TruncateAt.END);
-        nextPromptText.setBackground(new GlassDrawable(true, 14));
-        nextPromptText.setPadding(dp(16), dp(8), dp(16), dp(8));
+        nextPromptText.setTextColor(0xFFFFFFFF);
+        nextPromptText.setShadowLayer(dp(1), 0, dp(1), 0x99000000);
+        nextPromptText.setBackground(new GlassKit.RefractionLens(glassField, nextPromptText, GlassKit.CAPSULE, true));
+        nextPromptText.setPadding(dp(18), dp(10), dp(18), dp(10));
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tl.setMargins(0, dp(14), 0, 0);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        tl.setMargins(0, dp(16), 0, 0);
         nextPrompt.addView(nextPromptText, tl);
 
-        nextPromptCountdown = text("5 秒后自动播放", 15, 0xFFB3D9FF);
+        nextPromptCountdown = text("5 秒后自动播放", 17, 0xFFB3D9FF);
         nextPromptCountdown.setPadding(0, dp(14), 0, 0);
         nextPrompt.addView(nextPromptCountdown);
 
-        TextView sub = text("中间键立即播放  ·  返回键退出", 14, 0xFFB3D9FF);
-        sub.setPadding(0, dp(8), 0, 0);
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setGravity(Gravity.CENTER_VERTICAL);
+        btns.setPadding(0, dp(20), 0, 0);
+
+        nextCancelBtn = text("取消", 18, 0xFFFFFFFF);
+        nextCancelBtn.setGravity(Gravity.CENTER);
+        nextCancelBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        nextCancelBtn.setPadding(dp(30), dp(12), dp(30), dp(12));
+        nextCancelBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { cancelNextAndExit(); }
+        });
+        LinearLayout.LayoutParams cl = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(54));
+        cl.setMargins(0, 0, dp(16), 0);
+        btns.addView(nextCancelBtn, cl);
+
+        nextPlayBtn = text("播放下一集", 18, 0xFFFFFFFF);
+        nextPlayBtn.setGravity(Gravity.CENTER);
+        nextPlayBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        nextPlayBtn.setPadding(dp(30), dp(12), dp(30), dp(12));
+        nextPlayBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { confirmNextEpisode(); }
+        });
+        btns.addView(nextPlayBtn, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(54)));
+        nextPrompt.addView(btns);
+
+        TextView sub = text("左右键选择  ·  中间键确认  ·  返回键取消", 14, 0xFFB3D9FF);
+        sub.setPadding(0, dp(12), 0, 0);
         nextPrompt.addView(sub);
 
+        // 宽幅固定对话框，避免文字/按钮被压窄裁切（1280px 屏约 960dp 宽）
         FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dp(760), ViewGroup.LayoutParams.WRAP_CONTENT);
         rp.gravity = Gravity.CENTER;
         root.addView(nextPrompt, rp);
     }
 
-    /** 播完一集：同文件夹还有下一集则弹确认，5 秒后自动播放 */
+    /** 刷新「取消 / 播放下一集」焦点，默认落在取消上，不缩放以保持圆角 */
+    private void refreshNextChoice() {
+        boolean cancelFocus = nextChoice == 0;
+        // 透明折射透镜表达焦点，未选中项高透无边框，不再有蓝色实底
+        nextCancelBtn.setBackground(cancelFocus
+                ? new GlassKit.RefractionLens(glassField, nextCancelBtn, GlassKit.CAPSULE, true) : clearGlass(999));
+        nextPlayBtn.setBackground(!cancelFocus
+                ? new GlassKit.RefractionLens(glassField, nextPlayBtn, GlassKit.CAPSULE, true) : clearGlass(999));
+        nextCancelBtn.setElevation(cancelFocus ? dp(6) : 0f);
+        nextPlayBtn.setElevation(!cancelFocus ? dp(6) : 0f);
+        GlassKit.glide(cancelFocus ? nextCancelBtn : nextPlayBtn,
+                cancelFocus ? -dp(8) : dp(8), 0f);
+        nextCancelBtn.setTextColor(cancelFocus ? 0xFFFFFFFF : 0xB3FFFFFF);
+        nextPlayBtn.setTextColor(!cancelFocus ? 0xFFFFFFFF : 0xB3FFFFFF);
+    }
+
+    /** 取消自动下一集，退出播放 */
+    private void cancelNextAndExit() {
+        cancelNextConfirm();
+        exitPlayer();
+    }
+
+    /** 同文件夹按文件名顺序找第一个未播完 100% 的视频；没有返回 -1 */
+    private int findNextUnplayed() {
+        for (int i = 0; i < epFids.size() && i < epNames.size(); i++) {
+            if (!prefs.played100(epFids.get(i))) return i;
+        }
+        return -1;
+    }
+
+    /**
+     * 播完一集：
+     * 1) 把本集标为 100% 播完；
+     * 2) 在当前文件夹里按文件名先后找第一个未播完 100% 的视频；
+     * 3) 没有可播的（只有 1 个视频或其余都播完了）→ 自动退出播放；
+     * 4) 有则弹 5 秒确认，给明确的「取消」按钮，5 秒不操作自动播放。
+     */
     private void showNextConfirm() {
         if (activityStopped || isFinishing() || nextConfirmPending) return;
-        int next = epIndex + 1;
-        if (next < 0 || next >= epFids.size() || next >= epNames.size()) {
-            showControls();
-            setStatus("播放结束，按返回键退出");
+        prefs.markPlayed100(fid);
+        int next = findNextUnplayed();
+        if (next < 0) {
+            CrashLogger.log("no unplayed next in folder, auto exit, epCount=" + epFids.size());
+            Toast.makeText(this, "本文件夹已全部播完", Toast.LENGTH_SHORT).show();
+            exitPlayer();
             return;
         }
         nextEpIndex = next;
         nextCountdown = 5;
+        nextConfirmDeadline = System.currentTimeMillis() + 5000;
+        nextChoice = 0;
+        refreshNextChoice();
         nextPromptText.setText(epNames.get(next));
+        nextPromptText.setMarqueeActive(true);
         nextPromptCountdown.setText("5 秒后自动播放");
         nextConfirmPending = true;
         nextPrompt.setVisibility(View.VISIBLE);
         nextPrompt.bringToFront();
         ui.removeCallbacks(nextTick);
-        ui.postDelayed(nextTick, 1000);
-        CrashLogger.log("showNextConfirm next=" + next + " name=" + epNames.get(next));
+        ui.postDelayed(nextTick, 250);
+        CrashLogger.log("showNextConfirm next=" + next + " name=" + epNames.get(next)
+                + " deadline=" + nextConfirmDeadline);
     }
 
     private void cancelNextConfirm() {
         if (!nextConfirmPending) return;
         nextConfirmPending = false;
         ui.removeCallbacks(nextTick);
+        if (nextPromptText != null) nextPromptText.setMarqueeActive(false);
         if (nextPrompt != null) nextPrompt.setVisibility(View.GONE);
         nextEpIndex = -1;
     }
@@ -543,6 +681,7 @@ public class PlayerActivity extends Activity {
     private void confirmNextEpisode() {
         if (!nextConfirmPending || nextEpIndex < 0) return;
         int idx = nextEpIndex;
+        CrashLogger.log("confirmNextEpisode idx=" + idx + " fid=" + epFids.get(idx));
         cancelNextConfirm();
         switchEpisode(idx);
         showAction(ICON_PLAY, "下一集  ·  " + epNames.get(idx));
@@ -552,7 +691,7 @@ public class PlayerActivity extends Activity {
     private void buildResumePrompt() {
         resumePrompt = new LinearLayout(this);
         resumePrompt.setOrientation(LinearLayout.VERTICAL);
-        resumePrompt.setBackground(new GlassDrawable(false, 26));
+        resumePrompt.setBackground(new GlassKit.RefractionLens(glassField, resumePrompt, 26, true));
         resumePrompt.setPadding(dp(30), dp(24), dp(30), dp(22));
         resumePrompt.setVisibility(View.GONE);
 
@@ -563,7 +702,7 @@ public class PlayerActivity extends Activity {
         // 时间点做成蓝色玻璃 chip，比纯文本更有层次
         resumePromptText = text("", 17, 0xFFFFFFFF);
         resumePromptText.setTypeface(Typeface.DEFAULT_BOLD);
-        resumePromptText.setBackground(new GlassDrawable(true, 14));
+        resumePromptText.setBackground(new GlassKit.RefractionLens(glassField, resumePromptText, GlassKit.CAPSULE, true));
         resumePromptText.setPadding(dp(16), dp(8), dp(16), dp(8));
         LinearLayout.LayoutParams tl = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -715,12 +854,12 @@ public class PlayerActivity extends Activity {
         panelItems.addView(card);
     }
 
-    /** 模块化卡片：玻璃圆角 + 左侧序号徽章 + 主标题/精简副标题，长文件名不再堆一屏文字 */
+    /** 模块化卡片（备用）：无边框，左侧序号徽章 + 主标题/精简副标题 */
     private View panelCard(int index, String main, String sub, boolean current) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.HORIZONTAL);
         card.setFocusable(false);
-        card.setBackground(new GlassDrawable(false, 12));
+        card.setBackground(null);
         card.setGravity(Gravity.CENTER_VERTICAL);
         card.setPadding(dp(12), dp(8), dp(14), dp(8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -731,7 +870,7 @@ public class PlayerActivity extends Activity {
         TextView badge = text(String.format("%02d", index + 1), 16, 0xE6FFFFFF);
         badge.setGravity(Gravity.CENTER);
         badge.setTypeface(Typeface.DEFAULT_BOLD);
-        badge.setBackground(new GlassDrawable(current, 10));
+        badge.setBackground(current ? new GlassKit.RefractionLens(glassField, badge, GlassKit.CAPSULE, true) : null);
         card.addView(badge, new LinearLayout.LayoutParams(dp(40), dp(40)));
         panelBadges.add(badge);
 
@@ -753,16 +892,16 @@ public class PlayerActivity extends Activity {
         return card;
     }
 
-    /** 老式朴素选集行：只有一行剧集名，没有徽章、没有副标题 */
+    /** 无边框菜单行：平时纯文字，聚焦时浮出无描边的液态玻璃高亮 */
     private View panelTextRow(String main, boolean current) {
-        TextView t = text(main, 17, current ? 0xFF66B2FF : 0xFFFFFFFF);
-        t.setBackground(new GlassDrawable(false, 12));
-        t.setPadding(dp(16), dp(10), dp(16), dp(10));
+        TextView t = text(main, 18, current ? 0xFF66B2FF : 0xE6FFFFFF);
+        t.setBackground(null);
+        t.setPadding(dp(18), dp(10), dp(18), dp(10));
         t.setEllipsize(TextUtils.TruncateAt.END);
         t.setFocusable(false);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
-        lp.setMargins(0, 0, 0, dp(6));
+        lp.setMargins(0, 0, 0, dp(4));
         t.setLayoutParams(lp);
         panelBadges.add(null); // 占位，保持与 panelRows 索引对齐
         return t;
@@ -806,10 +945,13 @@ public class PlayerActivity extends Activity {
     private void showPanel() {
         touch();
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) sidePanel.getLayoutParams();
-        int maxH = root.getHeight() > dp(120) ? root.getHeight() - dp(60) : dp(460);
-        lp.height = Math.min(Math.min(dp(460), maxH),
-                dp(98) + dp(70) * Math.max(1, panelRows.size()));
+        int maxH = root.getHeight() > dp(120) ? root.getHeight() - dp(50) - dp(60) : dp(440);
+        lp.height = Math.min(Math.min(dp(380), maxH),
+                dp(80) + dp(58) * Math.max(1, panelRows.size()));
         sidePanel.setLayoutParams(lp);
+        refreshGlass();
+        panelScrim.setFrostEnabled(true);
+        lastPanelIndex = -1;
         sidePanel.setVisibility(View.VISIBLE);
         sidePanel.setAlpha(0f);
         sidePanel.setTranslationX(dp(60));
@@ -820,6 +962,7 @@ public class PlayerActivity extends Activity {
     private void closePanel() {
         if (panelType == PANEL_NONE) return;
         panelType = PANEL_NONE;
+        panelScrim.setFrostEnabled(false);
         sidePanel.animate().alpha(0f).translationX(dp(60)).setDuration(200)
                 .withEndAction(new Runnable() {
                     @Override public void run() { sidePanel.setVisibility(View.GONE); }
@@ -831,10 +974,20 @@ public class PlayerActivity extends Activity {
         for (int i = 0; i < panelRows.size(); i++) {
             View r = panelRows.get(i);
             boolean focus = i == panelIndex;
-            // 不用缩放动画：硬件层会把玻璃圆角栅格化成矩形，选中态会变直角
-            r.setBackground(new GlassDrawable(focus, 12));
+            // 透明折射透镜：透出并轻微放大下层画面，不用蓝色填充，不缩放
+            r.setBackground(focus ? new GlassKit.RefractionLens(glassField, r, GlassKit.CAPSULE, true) : null);
+            r.setElevation(focus ? dp(8) : 0f);
+            if (focus && panelIndex != lastPanelIndex) {
+                GlassKit.glide(r, 0f, panelIndex > lastPanelIndex ? dp(10) : -dp(10));
+            } // 左上角光源 → 右下阴影，拉开层级距离
+            if (r instanceof TextView) {
+                TextView tv = (TextView) r;
+                boolean current = tv.getText().toString().startsWith("当前");
+                tv.setTextColor(focus ? 0xFFFFFFFF : (current ? 0xFF66B2FF : 0xD9FFFFFF));
+            }
             if (i < panelBadges.size() && panelBadges.get(i) != null) {
-                panelBadges.get(i).setBackground(new GlassDrawable(focus, 10));
+                View bd = panelBadges.get(i);
+                bd.setBackground(focus ? new GlassKit.RefractionLens(glassField, bd, GlassKit.CAPSULE, true) : null);
             }
             if (focus) {
                 final int y = r.getTop();
@@ -854,6 +1007,7 @@ public class PlayerActivity extends Activity {
                 });
             }
         }
+        lastPanelIndex = panelIndex;
     }
 
     private void movePanel(int delta) {
@@ -896,7 +1050,8 @@ public class PlayerActivity extends Activity {
 
     private void refreshLayers() {
         boolean onSeek = focusLayer == LAYER_SEEK;
-        seekLayer.setBackground(new GlassDrawable(onSeek, 12, true));
+        // 时间轴层不要任何外框：焦点只落在蓝色时间轴和白色滑块上
+        seekLayer.setBackground(null);
         seek.setActive(onSeek);
         timeText.setTextColor(onSeek ? 0xFF66B2FF : 0xE6FFFFFF);
         durationText.setTextColor(onSeek ? 0xFF66B2FF : 0xE6FFFFFF);
@@ -905,10 +1060,16 @@ public class PlayerActivity extends Activity {
         for (int i = 0; i < chips.size(); i++) {
             View c = chips.get(i);
             boolean focus = onButtons && i == chipIndex;
-            c.setBackground(new GlassDrawable(focus, 12, true));
+            c.setBackground(focus ? new GlassKit.RefractionLens(glassField, c, GlassKit.CAPSULE, true) : null);
+            c.setElevation(focus ? dp(8) : 0f);
+            if (focus && (chipIndex != lastFocusChip || focusLayer != lastFocusLayer)) {
+                GlassKit.glide(c, chipIndex > lastFocusChip ? dp(12) : -dp(12), 0f);
+            }
             if (i < chipIcons.size()) chipIcons.get(i).setFocused(focus);
-            // 焦点反馈只用蓝色玻璃背景，不缩放：避免圆角被栅格化成直角，也不压到进度条行
+            // 焦点反馈只用透明折射透镜（无蓝色填充），不缩放：避免圆角被栅格化成直角
         }
+        lastFocusChip = chipIndex;
+        lastFocusLayer = focusLayer;
     }
 
     private void showControls() {
@@ -925,6 +1086,9 @@ public class PlayerActivity extends Activity {
             controls.setTranslationY(dp(20));
             controls.animate().alpha(1f).translationY(0f).setDuration(280).start();
         }
+        ui.post(new Runnable() {
+            @Override public void run() { refreshGlass(); }
+        });
     }
 
     private void hideControls() {
@@ -934,6 +1098,7 @@ public class PlayerActivity extends Activity {
         if (titleText != null) titleText.setMarqueeActive(false);
         controls.setVisibility(View.GONE);
         scrim.setVisibility(View.GONE);
+        panelScrim.setFrostEnabled(false);
         if (clockText != null) clockText.setVisibility(View.GONE);
         focusLayer = LAYER_SCREEN;
         chipIndex = 0;
@@ -942,6 +1107,7 @@ public class PlayerActivity extends Activity {
 
     private void closePanelImmediate() {
         panelType = PANEL_NONE;
+        panelScrim.setFrostEnabled(false);
         sidePanel.animate().cancel();
         sidePanel.setVisibility(View.GONE);
     }
@@ -993,9 +1159,13 @@ public class PlayerActivity extends Activity {
         CrashLogger.log("playSource gen=" + playerGeneration + " idx=" + sourceIndex
                 + "/" + sources.size() + " label=" + sources.get(sourceIndex).label
                 + " fid=" + fid);
-        long carry = player == null ? 0 : Math.max(0, player.getCurrentPosition());
+        // 只有「同一集切换播放源」才续接进度；自动下一集时旧 player 停在片尾，
+        // 若把旧进度带过去会把新一集直接 seek 到片尾，造成不自动播下一集的假象。
+        long carry = (player != null && fid != null && fid.equals(playSourceFid))
+                ? Math.max(0, player.getCurrentPosition()) : 0;
         releasePlayer();
         pendingSeek = carry > 1000 ? carry : 0;
+        playSourceFid = fid;
         CloudApi.PlaySource s = sources.get(sourceIndex);
 
         Map<String, String> headers = new HashMap<String, String>();
@@ -1127,12 +1297,31 @@ public class PlayerActivity extends Activity {
         surface.setLayoutParams(new FrameLayout.LayoutParams(w, h, Gravity.CENTER));
     }
 
+    /** 实时采集下层控件并模糊，供渐变毛玻璃与透明折射透镜共用 */
+    private void refreshGlass() {
+        if (glassField.root() == null || controls == null) return;
+        glassField.refresh(scrim, controls);
+        if (panelScrim != null && panelScrim.getVisibility() == View.VISIBLE) panelScrim.invalidate();
+        for (int i = 0; i < chips.size(); i++) {
+            if (chips.get(i).getBackground() instanceof GlassKit.RefractionLens) chips.get(i).invalidate();
+        }
+        for (int i = 0; i < panelRows.size(); i++) {
+            if (panelRows.get(i).getBackground() instanceof GlassKit.RefractionLens) panelRows.get(i).invalidate();
+        }
+    }
+
     private void startTicker() {
         ui.postDelayed(new Runnable() {
             @Override public void run() {
                 if (isFinishing() || activityStopped) return;
                 updateLabels();
+                if (panelType != PANEL_NONE || controls.getVisibility() == View.VISIBLE) refreshGlass();
                 long now = System.currentTimeMillis();
+                // 兜底看门狗：即使 nextTick 因任何原因没跑，到 5 秒也必须自动播下一集
+                if (nextConfirmPending && now >= nextConfirmDeadline) {
+                    CrashLogger.log("nextTick watchdog -> confirmNextEpisode");
+                    confirmNextEpisode();
+                }
                 if (!menuPinned && !longPressActive && now - lastAction > 2000
                         && panelType == PANEL_NONE && controls.getVisibility() == View.VISIBLE) {
                     hideControls();
@@ -1304,11 +1493,18 @@ public class PlayerActivity extends Activity {
             return true;
         }
 
-        // 自动下一集确认：中间键立即播放，上下键仍只调音量，其它键忽略；返回键上面已直接退出
+        // 自动下一集确认：左右键选「取消 / 播放下一集」，中间键确认，上下键仍只调音量；
+        // 返回键上面已按取消处理，5 秒无操作自动播放下一集。
         if (nextConfirmPending) {
             if (action == KeyEvent.ACTION_DOWN) {
-                if (center) confirmNextEpisode();
-                else if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+                if (center) {
+                    if (nextChoice == 0) cancelNextAndExit();
+                    else confirmNextEpisode();
+                } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                        || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                    nextChoice = nextChoice == 0 ? 1 : 0;
+                    refreshNextChoice();
+                } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
                     changeVolume(0.1f);
                 } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN
                         || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
@@ -1337,20 +1533,33 @@ public class PlayerActivity extends Activity {
             if (action == KeyEvent.ACTION_UP && center) return true;
         }
 
-        // 长按快进/快退：会话一旦开始就锁定方向，期间任何 DOWN 都 touch 防止控制条自动隐藏，
+        // 长按快进/快退会话：
+        //   播放画面层按住左右键 3 秒 → 每 1 秒 ±60 秒；短按仍 ±10 秒
+        //   控制条按钮层按住「后退/快进」中间键 2 秒 → 每 1 秒 ±60 秒；短按仍 ±10 秒
+        // 会话一旦开始就锁定方向，期间任何 DOWN 都 touch 防止控制条自动隐藏，
         // 松手时无论当前焦点层变成什么，都只消费为本次快进/快退，绝不落到画面层的播放/暂停
-        boolean canStartLongPress = center && focusLayer == LAYER_BUTTONS && panelType == PANEL_NONE
+        boolean canStartChipLongPress = center && focusLayer == LAYER_BUTTONS && panelType == PANEL_NONE
                 && (chipIndex == 0 || chipIndex == 2);
-        if (longPressActive || canStartLongPress) {
+        boolean dirKey = keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT
+                || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND
+                || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD;
+        boolean canStartScreenDirLongPress = dirKey && focusLayer == LAYER_SCREEN
+                && panelType == PANEL_NONE;
+        if (longPressActive || canStartChipLongPress || canStartScreenDirLongPress) {
             if (action == KeyEvent.ACTION_DOWN) {
-                touch(); // 关键：按住期间持续刷新，避免 2 秒后 hideControls 把层退回画面层
+                touch(); // 关键：按住期间持续刷新，避免自动隐藏把层退回画面层
                 if (!longPressActive && event.getRepeatCount() == 0) {
+                    cancelLongPress(); // 先清旧会话，再开新会话（顺序反了会立刻把 active 清掉）
+                    longPressSource = canStartChipLongPress ? LONG_CHIP_CENTER : LONG_SCREEN_DIR;
+                    longPressDir = canStartChipLongPress
+                            ? (chipIndex == 0 ? -1 : 1)
+                            : ((keyCode == KeyEvent.KEYCODE_DPAD_LEFT
+                                || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) ? -1 : 1);
                     longPressActive = true;
                     longPressFired = false;
-                    longPressDir = (chipIndex == 0) ? -1 : 1;
-                    cancelLongPress();
                     final int dir = longPressDir;
-                    // 按住 2 秒后触发第一次 60 秒；之后只要还按着，每 1 秒再跳 60 秒
+                    final int delay = longPressSource == LONG_SCREEN_DIR ? 3000 : 2000;
                     longPressRunnable = new Runnable() {
                         @Override public void run() {
                             if (activityStopped || isFinishing() || !longPressActive) return;
@@ -1359,17 +1568,19 @@ public class PlayerActivity extends Activity {
                             scrubBy(dir * 60000L, false);
                             showAction(dir < 0 ? ICON_REWIND : ICON_FORWARD,
                                     dir < 0 ? "长按后退 1 分钟" : "长按快进 1 分钟");
+                            CrashLogger.log("longPress seek dir=" + dir + " source=" + longPressSource);
                             ui.postDelayed(this, 1000); // 持续按住则持续跳
                         }
                     };
-                    ui.postDelayed(longPressRunnable, 2000);
+                    ui.postDelayed(longPressRunnable, delay);
                 }
                 return true;
             } else if (action == KeyEvent.ACTION_UP && longPressActive) {
+                boolean wasChip = longPressSource == LONG_CHIP_CENTER;
+                int dir = longPressDir;
+                boolean fired = longPressFired;
                 cancelLongPress();
-                if (!longPressFired) scrubBy(longPressDir * 10000L, false);
-                longPressActive = false;
-                longPressFired = false;
+                if (!fired) scrubBy(dir * 10000L, wasChip);
                 touch();
                 return true;
             }
@@ -1386,6 +1597,7 @@ public class PlayerActivity extends Activity {
         }
         longPressActive = false;
         longPressFired = false;
+        longPressSource = 0;
     }
 
     private boolean handleKey(int keyCode) {
@@ -1425,12 +1637,26 @@ public class PlayerActivity extends Activity {
             }
         }
 
-        // 没有列表菜单时（播放画面 / 控制条按钮层），上下键只调音量
-        if (keyCode == KeyEvent.KEYCODE_DPAD_UP || keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-            changeVolume(0.1f); return true;
-        }
-        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            changeVolume(-0.1f); return true;
+        // 物理音量键（24/25）始终调音量，不受界面状态拦截
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) { changeVolume(0.1f); return true; }
+        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) { changeVolume(-0.1f); return true; }
+
+        // 控制条打开时，上下键只在「蓝色时间轴层」与「下方功能按钮层」之间切换，绝不调音量
+        if (controls.getVisibility() == View.VISIBLE) {
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                gotoLayer(LAYER_BUTTONS);
+                showChipSelected();
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                gotoLayer(LAYER_SEEK);
+                showAction(ICON_SEEK, "调整时间轴");
+                return true;
+            }
+        } else {
+            // 纯播放画面：上下键仍用于音量
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP) { changeVolume(0.1f); return true; }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) { changeVolume(-0.1f); return true; }
         }
 
         if (focusLayer == LAYER_BUTTONS) {
@@ -1492,7 +1718,7 @@ public class PlayerActivity extends Activity {
         } else {
             showControls();
             menuPinned = true;
-            gotoLayer(LAYER_BUTTONS);
+            gotoLayer(LAYER_SEEK);
         }
     }
 
@@ -1545,64 +1771,6 @@ public class PlayerActivity extends Activity {
 
     // ---------------------------------------------------------------- 自绘
 
-    /** Liquid Glass 近似：半透明渐变 + 亮顶边 + 镜面高光 + 细描边。焦点态加厚、转蓝。 */
-    private class GlassDrawable extends android.graphics.drawable.Drawable {
-        private final boolean focused;
-        private final boolean clear;
-        private final float radius;
-        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint gloss = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint edge = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint topline = new Paint(Paint.ANTI_ALIAS_FLAG);
-
-        GlassDrawable(boolean focused, float radiusDp) { this(focused, radiusDp, false); }
-
-        /** clear=true 为富媒体背景上的 clear 变体：高度半透明，能透出后面的视频 */
-        GlassDrawable(boolean focused, float radiusDp, boolean clear) {
-            this.focused = focused;
-            this.clear = clear;
-            this.radius = dp((int) radiusDp);
-            edge.setStyle(Paint.Style.STROKE);
-            edge.setStrokeWidth(dp(1));
-            topline.setStrokeWidth(dp(1));
-        }
-
-        @Override public void draw(Canvas c) {
-            Rect r = getBounds();
-            float half = dp(1) / 2f; // 描边内缩半像素，否则边框一半被 view 边界裁掉 → 显示不完整
-            RectF f = new RectF(r.left, r.top, r.right, r.bottom);
-            RectF inner = new RectF(f.left + half, f.top + half, f.right - half, f.bottom - half);
-            int top, bottom;
-            if (clear) {
-                top = focused ? 0x8C0A6FDB : 0x2E2E3A55;
-                bottom = focused ? 0xAD06418F : 0x59101826;
-            } else {
-                top = focused ? 0xE60A6FDB : 0xB81E2430;
-                bottom = focused ? 0xD9063F8F : 0xE60E121C;
-            }
-            fill.setShader(new LinearGradient(0, f.top, 0, f.bottom, top, bottom, Shader.TileMode.CLAMP));
-            c.drawRoundRect(f, radius, radius, fill);
-
-            gloss.setShader(new LinearGradient(0, f.top, 0, f.top + f.height() * 0.6f,
-                    focused ? 0x38FFFFFF : (clear ? 0x3DFFFFFF : 0x22FFFFFF),
-                    0x00FFFFFF, Shader.TileMode.CLAMP));
-            c.drawRoundRect(f, radius, radius, gloss);
-
-            // 亮顶边：内缩并留圆角余量，避免两端顶到边界被裁
-            topline.setColor(focused ? 0xFFFFFFFF : (clear ? 0xE6FFFFFF : 0xA6FFFFFF));
-            c.drawLine(inner.left + radius * 0.6f, inner.top + half,
-                    inner.right - radius * 0.6f, inner.top + half, topline);
-
-            // 完整描边：画在内缩矩形上，四边都可见
-            edge.setColor(focused ? 0xCCFFFFFF : (clear ? 0xB3FFFFFF : 0x70FFFFFF));
-            c.drawRoundRect(inner, Math.max(0, radius - half), Math.max(0, radius - half), edge);
-        }
-
-        @Override public void setAlpha(int alpha) { fill.setAlpha(alpha); }
-        @Override public void setColorFilter(ColorFilter cf) { fill.setColorFilter(cf); }
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-
     /** 极简白色细线/实心图标：参考横屏视频 App 控制条，纯图标不带任何说明文字 */
     private class IconView extends View {
         private int type = ICON_PLAY;
@@ -1632,7 +1800,8 @@ public class PlayerActivity extends Activity {
             p.setColor(ink);
             p.setStrokeWidth(dp(3));
             if (focused) {
-                glow.setColor(0x330A84FF);
+                // 聚焦不靠蓝色实底，只用高透白色柔光体现左上角打光
+                glow.setColor(0x26FFFFFF);
                 c.drawCircle(cx, cy, s * 0.78f, glow);
             }
 
@@ -1769,16 +1938,17 @@ public class PlayerActivity extends Activity {
 
         @Override protected void onDraw(Canvas canvas) {
             int w = getWidth(), h = getHeight();
-            float barH = active ? dp(6) : dp(4);
+            // 焦点全部集中在蓝色时间轴与白色滑块上：聚焦时加粗蓝条、放大滑块并给蓝色光晕
+            float barH = active ? dp(8) : dp(4);
             float y = (h - barH) / 2f;
             bg.setColor(active ? 0x66FFFFFF : 0x40FFFFFF);
             canvas.drawRoundRect(new RectF(0, y, w, y + barH), barH / 2, barH / 2, bg);
             fg.setColor(0xFF0A84FF);
             float pw = w * progress;
             if (pw > 0) canvas.drawRoundRect(new RectF(0, y, pw, y + barH), barH / 2, barH / 2, fg);
-            float kr = active ? dp(6) : dp(5);
-            knobRing.setColor(0x55FFFFFF);
-            canvas.drawCircle(pw, h / 2f, kr + dp(2), knobRing);
+            float kr = active ? dp(9) : dp(5);
+            knobRing.setColor(active ? 0x990A84FF : 0x44FFFFFF);
+            canvas.drawCircle(pw, h / 2f, kr + (active ? dp(4) : dp(2)), knobRing);
             knob.setColor(0xFFFFFFFF);
             canvas.drawCircle(pw, h / 2f, kr, knob);
         }

@@ -39,6 +39,18 @@ public class Prefs {
     public int brightnessIndex() { return sp.getInt("brightness_idx", 5); }
     public void setBrightnessIndex(int idx) { sp.edit().putInt("brightness_idx", idx).apply(); }
 
+    // ---------- 100% 播完标记（真正播到片尾，用于自动下一集筛选） ----------
+
+    public boolean played100(String fid) {
+        if (fid == null || fid.length() == 0) return false;
+        return sp.getBoolean("full_" + fid, false);
+    }
+
+    public void markPlayed100(String fid) {
+        if (fid == null || fid.length() == 0) return;
+        sp.edit().putBoolean("full_" + fid, true).apply();
+    }
+
     // ---------- 看完标记（播放到 95% 自动标记） ----------
 
     /** 返回看完日期「yyyy.MM.dd」；没看过返回空串。 */

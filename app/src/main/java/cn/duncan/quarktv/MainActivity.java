@@ -40,6 +40,13 @@ public class MainActivity extends Activity {
     private volatile boolean qrAlive = false;
 
     private FrameLayout root;
+    /** 环境色彩底层：为整app的液态玻璃折射提供可折射的高透活力色 */
+    private GlassKit.AmbientBackdropView ambient;
+    private final GlassKit.Field glassField = new GlassKit.Field();
+    private LinearLayout browserHeader;
+    private ScrollView listScroll;
+    private int lastFocusTop = -1;
+    private boolean glassTickerRunning = false;
     private ImageView qrImage;
     private TextView statusText;
     private TextView pathText;
@@ -70,7 +77,9 @@ public class MainActivity extends Activity {
         prefs = new Prefs(this);
         root = new FrameLayout(this);
         root.setBackgroundColor(color(R.color.bg));
+        ambient = new GlassKit.AmbientBackdropView(this);
         setContentView(root);
+        glassField.bind(root);
         if (api.hasLogin()) showBrowser(); else showLogin();
     }
 
@@ -104,39 +113,70 @@ public class MainActivity extends Activity {
     }
 
     /** 选中与未选中都用同一个圆角半径，避免 StateListDrawable 焦点态变成直角 */
-    private static final float ROW_RADIUS = 14f;
+    private static final float ROW_RADIUS = 999f; // 胶囊形，等价 border-radius: 999px
 
+    /** 高透标准玻璃底：不放实色、不放边框，靠环境色与焦点折射体现层级 */
     private GradientDrawable rowBg() {
-        return shape(0xFFFFFFFF, 0xFFD8E2F0, ROW_RADIUS);
+        return shape(0x33FFFFFF, 0, ROW_RADIUS); // 高透：环境色与下层内容清晰可见
     }
 
-    /** 焦点切换时显式重设行背景：蓝色圆角 / 白色圆角，圆角半径完全一致 */
+    /**
+     * 焦点 = 透明折射透镜：透出并轻微放大下层内容，不做蓝色填充；
+     * 配合 setElevation 的右下阴影（左上角光源）拉开空间距离。
+     */
     private void applyRowFocus(View v, boolean has) {
-        v.setBackground(shape(has ? 0xFF0A84FF : 0xFFFFFFFF,
-                has ? 0xFFFFFFFF : 0xFFD8E2F0, ROW_RADIUS));
+        v.setBackground(has
+                ? new GlassKit.RefractionLens(glassField, v, GlassKit.CAPSULE, false)
+                : rowBg());
+        v.setElevation(has ? dp(6) : 0f);
+        if (has) {
+            int top = v.getTop();
+            GlassKit.glide(v, 0f, top >= lastFocusTop ? dp(10) : -dp(10));
+            lastFocusTop = top;
+            scrollFocusIntoView(v);
+        }
     }
 
-    /** 图标块也保持圆角：选中蓝底、未选中浅灰底 */
-    private void applyIconFocus(ImageView iv, boolean has) {
-        if (iv != null) iv.setBackground(shape(has ? 0xFF3D8BEF : 0xFFEDF2FA, 0, 8));
+    /** 上下切换文件/按钮时列表跟着平滑滑动，形成焦点位移交接 */
+    private void scrollFocusIntoView(View v) {
+        if (listScroll == null) return;
+        final int y = v.getTop();
+        final int h = v.getHeight();
+        listScroll.post(new Runnable() {
+            @Override public void run() {
+                int sy = listScroll.getScrollY();
+                int vh = listScroll.getHeight();
+                if (y < sy + dp(8)) listScroll.smoothScrollTo(0, Math.max(0, y - dp(12)));
+                else if (y + h > sy + vh - dp(8)) {
+                    listScroll.smoothScrollTo(0, y + h - vh + dp(12));
+                }
+            }
+        });
     }
 
-    private StateListDrawable btnBg() {
-        StateListDrawable s = new StateListDrawable();
-        s.addState(new int[]{android.R.attr.state_focused}, shape(0xFF0A84FF, 0xFFFFFFFF, 18));
-        s.addState(new int[]{android.R.attr.state_pressed}, shape(0xFF0060D0, 0x99FFFFFF, 18));
-        s.addState(new int[]{}, shape(0xFFF2F6FC, 0xFFCEDCEF, 18));
-        return s;
+    /** 图标块用 High transparency & Vibrant colors：文件夹橙、视频蓝，左上角打光 */
+    private void applyIconFocus(ImageView iv, boolean has, boolean dir) {
+        if (iv == null) return;
+        if (has) {
+            GradientDrawable g = new GradientDrawable(
+                    GradientDrawable.Orientation.TL_BR,
+                    dir ? new int[]{0xFFFFB93B, 0xFFFF9500}
+                        : new int[]{0xFF5AC8FA, 0xFF007AFF});
+            g.setCornerRadius(dp(10));
+            iv.setBackground(g);
+        } else {
+            iv.setBackground(shape(0x55E8F1FF, 0, 10));
+        }
     }
 
-    /** 焦点切换时给文字提亮/恢复，配合背景和缩放形成完整反馈 */
+    /** 焦点切换时提高文字对比（玻璃无蓝色实底，文字保持深色高可读） */
     private void setRowTextColor(View v, boolean focused) {
         if (!(v instanceof ViewGroup)) return;
         ViewGroup g = (ViewGroup) v;
         for (int i = 0; i < g.getChildCount(); i++) {
             View c = g.getChildAt(i);
             if (c instanceof TextView) {
-                ((TextView) c).setTextColor(focused ? 0xFFFFFFFF : color(R.color.text));
+                ((TextView) c).setTextColor(focused ? 0xFF0A2540 : color(R.color.text));
             } else if (c instanceof ViewGroup) {
                 setRowTextColor(c, focused);
             }
@@ -157,18 +197,25 @@ public class MainActivity extends Activity {
         t.setPadding(dp(18), 0, dp(18), 0);
         t.setFocusable(true);
         t.setFocusableInTouchMode(true);
-        t.setBackground(btnBg());
+        t.setBackground(shape(0x33FFFFFF, 0, 999));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
         lp.setMargins(0, 0, 0, dp(10));
         t.setLayoutParams(lp);
         t.setOnClickListener(l);
         t.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override public void onFocusChange(View v, boolean has) {
-                t.setTextColor(has ? 0xFFFFFFFF : color(R.color.text));
-                // 不用缩放动画：硬件层会把圆角栅格化成直角，选中态与未选中态圆角会不一致
-                v.setBackground(shape(has ? 0xFF0A84FF : 0xFFF2F6FC,
-                        has ? 0xFFFFFFFF : 0xFFCEDCEF, 18));
+                // 聚焦 = 透明折射透镜，不用蓝色实底、不用缩放动画
+                t.setTextColor(has ? 0xFF0066CC : color(R.color.text));
+                v.setBackground(has
+                        ? new GlassKit.RefractionLens(glassField, v, GlassKit.CAPSULE, false)
+                        : shape(0x33FFFFFF, 0, 999));
+                v.setElevation(has ? dp(6) : 0f);
+                if (has) {
+                    int top = v.getTop();
+                    GlassKit.glide(v, 0f, top >= lastFocusTop ? dp(8) : -dp(8));
+                    lastFocusTop = top;
+                }
             }
         });
         return t;
@@ -176,7 +223,7 @@ public class MainActivity extends Activity {
 
     private View divider() {
         View v = new View(this);
-        v.setBackgroundColor(0xFFDCE5F2);
+        v.setBackgroundColor(0x2664748B);
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
         lp.setMargins(0, dp(12), 0, dp(12));
@@ -195,7 +242,8 @@ public class MainActivity extends Activity {
         box.setGravity(Gravity.CENTER_VERTICAL);
 
         FrameLayout card = new FrameLayout(this);
-        card.setBackground(shape(0xFFFFFFFF, 0xFFD7E2F2, 8));
+        card.setBackground(shape(0x4DFFFFFF, 0, 20));
+        card.setElevation(dp(10));
         card.setPadding(dp(8), dp(8), dp(8), dp(8));
         qrImage = new ImageView(this);
         qrImage.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -240,7 +288,10 @@ public class MainActivity extends Activity {
         box.addView(right);
 
         root.removeAllViews();
+        root.addView(ambient, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(box);
+        startGlassTicker();
         startQr();
     }
 
@@ -318,24 +369,60 @@ public class MainActivity extends Activity {
     }
 
     private void showCookieDialog() {
+        final android.app.Dialog d = new android.app.Dialog(this);
+        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        if (d.getWindow() != null) {
+            d.getWindow().setBackgroundDrawable(
+                    new android.graphics.drawable.ColorDrawable(0x00000000));
+        }
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(32), dp(26), dp(32), dp(24));
+        box.setBackground(new GlassKit.RefractionLens(glassField, box, 26, false));
+        box.setElevation(dp(12));
+
+        TextView title = label("手动填入 Cookie", 22, color(R.color.text));
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        box.addView(title);
+        TextView msg = label("非官方接口失效时的备用登录方式。Cookie 仅存本机。", 15, color(R.color.sub));
+        msg.setPadding(0, dp(8), 0, dp(14));
+        box.addView(msg);
+
         final EditText et = new EditText(this);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         et.setHint("粘贴浏览器 F12 里网盘网页请求的完整 Cookie");
         et.setText(api.cookie());
         et.setTextSize(14);
-        new AlertDialog.Builder(this)
-                .setTitle("手动填入 Cookie")
-                .setMessage("非官方接口失效时的备用登录方式。Cookie 仅存本机。")
-                .setView(et)
-                .setPositiveButton("保存并登录", new DialogInterface.OnClickListener() {
-                    @Override public void onClick(DialogInterface d, int w) {
-                        api.setCookie(et.getText().toString());
-                        prefs.setNickname("");
-                        if (api.hasLogin()) showBrowser(); else toast("Cookie 里没有 __pus / __puus");
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        et.setTextColor(color(R.color.text));
+        et.setBackground(shape(0x55FFFFFF, 0, 14));
+        et.setPadding(dp(14), dp(10), dp(14), dp(10));
+        box.addView(et, new LinearLayout.LayoutParams(dp(560), dp(56)));
+
+        LinearLayout btns = new LinearLayout(this);
+        btns.setOrientation(LinearLayout.HORIZONTAL);
+        btns.setPadding(0, dp(18), 0, 0);
+        TextView ok = button("保存并登录", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                api.setCookie(et.getText().toString());
+                prefs.setNickname("");
+                d.dismiss();
+                if (api.hasLogin()) showBrowser(); else toast("Cookie 里没有 __pus / __puus");
+            }
+        });
+        TextView cancel = button("取消", new View.OnClickListener() {
+            @Override public void onClick(View v) { d.dismiss(); }
+        });
+        LinearLayout.LayoutParams bl = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        bl.setMargins(0, 0, dp(12), 0);
+        ok.setLayoutParams(bl);
+        cancel.setLayoutParams(new LinearLayout.LayoutParams(0, dp(48), 1f));
+        btns.addView(ok);
+        btns.addView(cancel);
+        box.addView(btns);
+
+        d.setContentView(box);
+        d.show();
     }
 
     private void setStatus(String s) { if (statusText != null) statusText.setText(s); }
@@ -346,12 +433,14 @@ public class MainActivity extends Activity {
         qrAlive = false;
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
-        page.setBackgroundColor(color(R.color.bg));
+        page.setBackgroundColor(0x00000000); // 透出环境色彩底层
 
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(color(R.color.panel));
+        browserHeader = header;
+        header.setBackgroundColor(0x00000000);
+        header.setElevation(dp(10)); // 分层架构：顶栏浮在内容层上方
         header.setPadding(dp(26), dp(10), dp(26), dp(12));
 
         // 左列：第一行（品牌 + 第 N 层徽章 + 深度圆点），第二行（面包屑路径）
@@ -367,9 +456,9 @@ public class MainActivity extends Activity {
         brand.setTypeface(Typeface.DEFAULT_BOLD);
         row1.addView(brand);
 
-        depthText = label("第 1 层", 18, 0xFFFFFFFF);
+        depthText = label("第 1 层", 18, 0xFF007AFF);
         depthText.setTypeface(Typeface.DEFAULT_BOLD);
-        depthText.setBackground(shape(0xFF0A84FF, 0xFFFFFFFF, 12));
+        depthText.setBackground(new GlassKit.RefractionLens(glassField, depthText, GlassKit.CAPSULE, false));
         depthText.setPadding(dp(14), dp(4), dp(14), dp(4));
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -401,7 +490,7 @@ public class MainActivity extends Activity {
         page.addView(header, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         View sep = new View(this);
-        sep.setBackgroundColor(0xFFE3EAF5);
+        sep.setBackgroundColor(0x3364748B);
         page.addView(sep, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
 
@@ -425,6 +514,7 @@ public class MainActivity extends Activity {
         body.addView(side);
 
         ScrollView scroll = new ScrollView(this);
+        listScroll = scroll;
         scroll.setLayoutParams(new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         scroll.setClipToPadding(false);
         scroll.setPadding(0, 0, dp(10), 0);
@@ -437,11 +527,38 @@ public class MainActivity extends Activity {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         root.removeAllViews();
+        root.addView(ambient, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(page);
+        root.post(new Runnable() {
+            @Override public void run() {
+                if (browserHeader != null) {
+                    // 顶栏也是一层高透折射玻璃，与内容层拉开空间距离
+                    browserHeader.setBackground(new GlassKit.RefractionLens(
+                            glassField, browserHeader, 20, false));
+                }
+            }
+        });
+        startGlassTicker();
         String nick = prefs.nickname();
         accountText.setText(nick.isEmpty() ? "已登录" : nick);
         if (stack.isEmpty()) stack.add(new String[]{"0", "我的网盘"});
         loadDir();
+    }
+
+    /** 实时刷新玻璃背景场，使聚焦折射透镜反映下方真实画面（频率 400ms，1/6 分辨率） */
+    private void startGlassTicker() {
+        if (glassTickerRunning) return;
+        glassTickerRunning = true;
+        root.post(new Runnable() {
+            @Override public void run() {
+                if (isFinishing()) { glassTickerRunning = false; return; }
+                if (inBrowser) glassField.refresh(ambient, listBox);
+                else glassField.refresh(ambient);
+                root.invalidate();
+                root.postDelayed(this, 400);
+            }
+        });
     }
 
     private void loadDir() {
@@ -526,7 +643,7 @@ public class MainActivity extends Activity {
             boolean cur = i == depth - 1;
             GradientDrawable g = new GradientDrawable();
             g.setShape(GradientDrawable.OVAL);
-            g.setColor(cur ? 0xFF0A84FF : 0xFFC4D2E4);
+            g.setColor(cur ? 0xFF007AFF : 0x66A8B8CC);
             int sz = cur ? dp(12) : dp(9);
             View d = new View(this);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(sz, sz);
@@ -606,7 +723,7 @@ public class MainActivity extends Activity {
         final ImageView icon = new ImageView(this);
         icon.setImageDrawable(new SkeuoDrawable(false));
         icon.setScaleType(ImageView.ScaleType.FIT_XY);
-        icon.setBackground(shape(0xFFEDF2FA, 0, 8));
+        icon.setBackground(shape(0x55E8F1FF, 0, 10));
         icon.setLayoutParams(new LinearLayout.LayoutParams(dp(52), dp(46)));
         card.addView(icon);
 
@@ -635,7 +752,7 @@ public class MainActivity extends Activity {
             @Override public void onFocusChange(View v, boolean has) {
                 setRowTextColor(v, has);
                 applyRowFocus(v, has);
-                applyIconFocus(icon, has);
+                applyIconFocus(icon, has, false);
             }
         });
         return card;
@@ -693,7 +810,7 @@ public class MainActivity extends Activity {
             ImageView icon = new ImageView(this);
             icon.setImageDrawable(new SkeuoDrawable(f.dir));
             icon.setScaleType(ImageView.ScaleType.FIT_XY);
-            icon.setBackground(shape(0xFFEDF2FA, 0, 8));
+            icon.setBackground(shape(0x55E8F1FF, 0, 10));
             icon.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(43)));
             iconHolder[0] = icon;
             row.addView(icon);
@@ -728,7 +845,7 @@ public class MainActivity extends Activity {
                 @Override public void onFocusChange(View v, boolean has) {
                     setRowTextColor(v, has);
                     applyRowFocus(v, has);
-                    applyIconFocus(iconHolder[0], has);
+                    applyIconFocus(iconHolder[0], has, f.dir);
                     t.setMarqueeActive(has); // 放不下的文件名在选中行左右慢慢飘动
                 }
             });
